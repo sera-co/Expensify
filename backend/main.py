@@ -1,5 +1,7 @@
+import calendar
+import re
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from datetime import date as DateType
 from typing import Optional
 
@@ -84,6 +86,21 @@ def category_totals(db: Session, user_id: int, start: date, end: date) -> dict:
     for category, amount in rows:
         totals[category] = amount or 0.0
     return totals
+
+
+def _expense_total(db: Session, user_id: int, start: date, end: date) -> float:
+    return db.scalar(
+        select(func.coalesce(func.sum(ExpenseRecord.amount), 0.0)).where(
+            ExpenseRecord.user_id == user_id,
+            ExpenseRecord.date >= start,
+            ExpenseRecord.date <= end,
+        )
+    ) or 0.0
+
+
+def _month_bounds(year: int, month: int) -> tuple[date, date]:
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
 
 
 def token_response(user: UserRecord) -> dict:
@@ -216,6 +233,141 @@ def get_monthly_expenses(
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error retrieving monthly expenses: {str(e)}")
+
+
+@app.get("/analytics/category-breakdown")
+def get_category_breakdown(
+    from_date: DateType,
+    to_date: DateType,
+    db: Session = Depends(get_db),
+    user: UserRecord = Depends(get_current_user),
+):
+    if from_date > to_date:
+        raise HTTPException(status_code=422, detail="from_date must be on or before to_date")
+
+    rows = db.execute(
+        select(ExpenseRecord.category, func.sum(ExpenseRecord.amount).label("total"))
+        .where(
+            ExpenseRecord.user_id == user.id,
+            ExpenseRecord.date >= from_date,
+            ExpenseRecord.date <= to_date,
+        )
+        .group_by(ExpenseRecord.category)
+        .order_by(func.sum(ExpenseRecord.amount).desc(), ExpenseRecord.category.asc())
+    ).all()
+    total = sum(float(row.total) for row in rows)
+    return {
+        "from_date": from_date,
+        "to_date": to_date,
+        "total": total,
+        "categories": [
+            {
+                "category": row.category,
+                "total": float(row.total),
+                "percentage": float(row.total) / total * 100 if total else 0.0,
+            }
+            for row in rows
+        ],
+    }
+
+
+@app.get("/analytics/monthly-totals")
+def get_monthly_totals(
+    year: int,
+    db: Session = Depends(get_db),
+    user: UserRecord = Depends(get_current_user),
+):
+    if not 1 <= year <= 9999:
+        raise HTTPException(status_code=422, detail="year must be between 1 and 9999")
+
+    year_start = date(year, 1, 1)
+    year_end = date(year, 12, 31)
+    rows = db.execute(
+        select(
+            func.strftime("%m", ExpenseRecord.date).label("month"),
+            func.sum(ExpenseRecord.amount).label("total"),
+        )
+        .where(
+            ExpenseRecord.user_id == user.id,
+            ExpenseRecord.date >= year_start,
+            ExpenseRecord.date <= year_end,
+        )
+        .group_by(func.strftime("%m", ExpenseRecord.date))
+    ).all()
+    totals_by_month = {int(row.month): float(row.total) for row in rows}
+    months = [{"month": month, "total": totals_by_month.get(month, 0.0)} for month in range(1, 13)]
+    return {"year": year, "total": sum(item["total"] for item in months), "months": months}
+
+
+@app.get("/analytics/daily-totals")
+def get_daily_totals(
+    month: str,
+    db: Session = Depends(get_db),
+    user: UserRecord = Depends(get_current_user),
+):
+    if not re.fullmatch(r"\d{4}-\d{2}", month):
+        raise HTTPException(status_code=422, detail="month must use YYYY-MM format")
+    try:
+        parsed_month = datetime.strptime(month, "%Y-%m").date()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="month must be a valid calendar month in YYYY-MM format")
+
+    month_start, month_end = _month_bounds(parsed_month.year, parsed_month.month)
+    rows = db.execute(
+        select(ExpenseRecord.date, func.sum(ExpenseRecord.amount).label("total"))
+        .where(
+            ExpenseRecord.user_id == user.id,
+            ExpenseRecord.date >= month_start,
+            ExpenseRecord.date <= month_end,
+        )
+        .group_by(ExpenseRecord.date)
+    ).all()
+    totals_by_day = {row.date.day: float(row.total) for row in rows}
+    days = [
+        {"date": date(parsed_month.year, parsed_month.month, day), "total": totals_by_day.get(day, 0.0)}
+        for day in range(1, month_end.day + 1)
+    ]
+    return {"month": month, "total": sum(item["total"] for item in days), "days": days}
+
+
+@app.get("/analytics/compare")
+def compare_periods(
+    period: str,
+    target_date: DateType = Query(alias="date"),
+    db: Session = Depends(get_db),
+    user: UserRecord = Depends(get_current_user),
+):
+    if period not in {"week", "month", "year"}:
+        raise HTTPException(status_code=422, detail="period must be one of: week, month, year")
+
+    if period == "week":
+        current_start = target_date - timedelta(days=target_date.weekday())
+        current_end = current_start + timedelta(days=6)
+        previous_start = current_start - timedelta(days=7)
+        previous_end = current_start - timedelta(days=1)
+    elif period == "month":
+        current_start, current_end = _month_bounds(target_date.year, target_date.month)
+        previous_month = current_start - timedelta(days=1)
+        previous_start, previous_end = _month_bounds(previous_month.year, previous_month.month)
+    else:
+        if target_date.year == 1:
+            raise HTTPException(status_code=422, detail="year comparison requires a date in year 2 or later")
+        current_start = date(target_date.year, 1, 1)
+        current_end = date(target_date.year, 12, 31)
+        previous_start = date(target_date.year - 1, 1, 1)
+        previous_end = date(target_date.year - 1, 12, 31)
+
+    current_total = _expense_total(db, user.id, current_start, current_end)
+    previous_total = _expense_total(db, user.id, previous_start, previous_end)
+    difference = current_total - previous_total
+    percent_change = difference / previous_total * 100 if previous_total else None
+    return {
+        "period": period,
+        "current_period": {"start": current_start, "end": current_end, "total": current_total},
+        "previous_period": {"start": previous_start, "end": previous_end, "total": previous_total},
+        "difference": difference,
+        "percent_change": percent_change,
+    }
 
 
 @app.get("/")

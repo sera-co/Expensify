@@ -40,6 +40,35 @@ export interface MonthlyExpenseResponse {
   totals_by_category: { [category: string]: number };
 }
 
+export interface CategoryBreakdownResponse {
+  from_date: string;
+  to_date: string;
+  total: number;
+  categories: Array<{ category: string; total: number; percentage: number }>;
+}
+
+export interface MonthlyTotalsResponse {
+  year: number;
+  total: number;
+  months: Array<{ month: number; total: number }>;
+}
+
+export interface DailyTotalsResponse {
+  month: string;
+  total: number;
+  days: Array<{ date: string; total: number }>;
+}
+
+export type AnalyticsPeriod = 'week' | 'month' | 'year';
+
+export interface PeriodComparisonResponse {
+  period: AnalyticsPeriod;
+  current_period: { start: string; end: string; total: number };
+  previous_period: { start: string; end: string; total: number };
+  difference: number;
+  percent_change: number | null;
+}
+
 export interface ExpenseFilters {
   category?: string;
   from_date?: string;
@@ -202,6 +231,24 @@ class ApiService {
       method: 'POST',
       body: JSON.stringify({ target_date: date }),
     });
+  }
+
+  async getCategoryBreakdown(fromDate: string, toDate: string): Promise<CategoryBreakdownResponse> {
+    const params = new URLSearchParams({ from_date: fromDate, to_date: toDate });
+    return this.fetchApi(`/analytics/category-breakdown?${params}`);
+  }
+
+  async getMonthlyTotals(year: number): Promise<MonthlyTotalsResponse> {
+    return this.fetchApi(`/analytics/monthly-totals?year=${year}`);
+  }
+
+  async getDailyTotals(month: string): Promise<DailyTotalsResponse> {
+    return this.fetchApi(`/analytics/daily-totals?month=${encodeURIComponent(month)}`);
+  }
+
+  async getPeriodComparison(period: AnalyticsPeriod, date: string): Promise<PeriodComparisonResponse> {
+    const params = new URLSearchParams({ period, date });
+    return this.fetchApi(`/analytics/compare?${params}`);
   }
 
   // Get filtered and paginated expenses
