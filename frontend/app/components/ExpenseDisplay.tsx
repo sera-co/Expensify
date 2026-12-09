@@ -1,17 +1,23 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   apiService,
+  CategoryBreakdownResponse,
+  DailyTotalsResponse,
   DailyExpenseResponse,
   WeeklyExpenseResponse,
   MonthlyExpenseResponse,
+  MonthlyTotalsResponse,
+  PeriodComparisonResponse,
   StoredExpense,
   ApiError,
 } from '../lib/api';
-import { Calendar, RefreshCw, BarChart3, PieChart, TrendingUp, Eye, Pencil, Trash2, Check, X } from 'lucide-react';
+import { Calendar, RefreshCw, BarChart3, PieChart, TrendingUp, TrendingDown, Eye, Pencil, Trash2, Check, X } from 'lucide-react';
+import MonthlyAnalyticsCharts from './MonthlyAnalyticsCharts';
+import YearlyAnalyticsChart from './YearlyAnalyticsChart';
 
-type ViewMode = 'daily' | 'weekly' | 'monthly';
+type ViewMode = 'daily' | 'weekly' | 'monthly' | 'yearly';
 
 const categoryColors: { [key: string]: string } = {
   'Food': 'from-orange-400 to-red-500',
@@ -41,6 +47,13 @@ export default function ExpenseDisplay() {
   const [dailyData, setDailyData] = useState<DailyExpenseResponse | null>(null);
   const [weeklyData, setWeeklyData] = useState<WeeklyExpenseResponse | null>(null);
   const [monthlyData, setMonthlyData] = useState<MonthlyExpenseResponse | null>(null);
+  const [categoryBreakdown, setCategoryBreakdown] = useState<CategoryBreakdownResponse | null>(null);
+  const [dailyTotals, setDailyTotals] = useState<DailyTotalsResponse | null>(null);
+  const [yearlyTotals, setYearlyTotals] = useState<MonthlyTotalsResponse | null>(null);
+  const [comparison, setComparison] = useState<PeriodComparisonResponse | null>(null);
+  const [analyticsError, setAnalyticsError] = useState('');
+  const [year, setYear] = useState(new Date().getFullYear());
+  const [yearInput, setYearInput] = useState(String(new Date().getFullYear()));
   const [loading, setLoading] = useState(false);
 
   // Edit state (daily view only)
@@ -50,36 +63,70 @@ export default function ExpenseDisplay() {
   const [editDescription, setEditDescription] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     setLoading(true);
+    setAnalyticsError('');
     try {
       switch (viewMode) {
-        case 'daily':
-          const daily = await apiService.getDailyExpenses(date);
+        case 'daily': {
+          const [daily, dailyComparison] = await Promise.all([
+            apiService.getDailyExpenses(date),
+            apiService.getPeriodComparison('week', date),
+          ]);
           setDailyData(daily);
+          setComparison(dailyComparison);
           break;
-        case 'weekly':
-          const weekly = await apiService.getWeeklyExpenses(date);
+        }
+        case 'weekly': {
+          const [weekly, weeklyComparison] = await Promise.all([
+            apiService.getWeeklyExpenses(date),
+            apiService.getPeriodComparison('week', date),
+          ]);
           setWeeklyData(weekly);
+          setComparison(weeklyComparison);
           break;
-        case 'monthly':
-          const monthly = await apiService.getMonthlyExpenses(date);
+        }
+        case 'monthly': {
+          const month = date.slice(0, 7);
+          const monthStart = `${month}-01`;
+          const monthEnd = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0))
+            .toISOString().slice(0, 10);
+          const [monthly, categories, days, monthlyComparison] = await Promise.all([
+            apiService.getMonthlyExpenses(date),
+            apiService.getCategoryBreakdown(monthStart, monthEnd),
+            apiService.getDailyTotals(month),
+            apiService.getPeriodComparison('month', date),
+          ]);
           setMonthlyData(monthly);
+          setCategoryBreakdown(categories);
+          setDailyTotals(days);
+          setComparison(monthlyComparison);
           break;
+        }
+        case 'yearly': {
+          const yearDate = `${year}-06-15`;
+          const [totals, yearlyComparison] = await Promise.all([
+            apiService.getMonthlyTotals(year),
+            apiService.getPeriodComparison('year', yearDate),
+          ]);
+          setYearlyTotals(totals);
+          setComparison(yearlyComparison);
+          break;
+        }
       }
     } catch (error) {
       console.error('Error fetching data:', error);
       if (error instanceof ApiError && error.status === 401) return;
-      alert('Failed to fetch expenses. Please try again.');
+      setAnalyticsError('Failed to load analytics. Please try again.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [date, viewMode, year]);
 
   useEffect(() => {
     setEditingId(null); // leave edit mode when the view or date changes
-    fetchData();
-  }, [viewMode, date]);
+    void fetchData();
+  }, [fetchData]);
 
   const refreshData = () => {
     fetchData();
@@ -259,7 +306,7 @@ export default function ExpenseDisplay() {
     if (!weeklyData) return null;
 
     const categories = Object.entries(weeklyData.totals_by_category);
-    const maxAmount = Math.max(...categories.map(([_, amount]) => amount), 1);
+    const maxAmount = Math.max(...categories.map(([, amount]) => amount), 1);
 
     return (
       <div className="space-y-6">
@@ -335,6 +382,7 @@ export default function ExpenseDisplay() {
             </div>
           ))}
         </div>
+        <MonthlyAnalyticsCharts categories={categoryBreakdown} dailyTotals={dailyTotals} />
       </div>
     );
   };
@@ -342,7 +390,48 @@ export default function ExpenseDisplay() {
   const viewModeIcons = {
     daily: <Eye className="w-4 h-4" />,
     weekly: <BarChart3 className="w-4 h-4" />,
-    monthly: <PieChart className="w-4 h-4" />
+    monthly: <PieChart className="w-4 h-4" />,
+    yearly: <BarChart3 className="w-4 h-4" />,
+  };
+
+  const renderComparison = () => {
+    if (!comparison) return null;
+    const isIncrease = comparison.difference > 0;
+    const Indicator = isIncrease ? TrendingUp : TrendingDown;
+    const percentage = comparison.percent_change === null
+      ? 'n/a'
+      : `${comparison.percent_change > 0 ? '+' : ''}${comparison.percent_change.toFixed(1)}%`;
+
+    return (
+      <section className="glass-card rounded-2xl p-5 mb-6">
+        <div className="flex items-center justify-between gap-3 mb-4">
+          <h3 className="font-semibold text-gray-800">This {comparison.period} vs previous {comparison.period}</h3>
+          <span className={`flex items-center gap-1 font-semibold ${isIncrease ? 'text-red-600' : 'text-green-600'}`}>
+            <Indicator className="w-4 h-4" />
+            {percentage}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <p className="text-xs text-gray-500">This period</p>
+            <p className="text-lg font-bold text-gray-800">₹{comparison.current_period.total.toFixed(2)}</p>
+            <p className="text-xs text-gray-500">{comparison.current_period.start} – {comparison.current_period.end}</p>
+          </div>
+          <div>
+            <p className="text-xs text-gray-500">Previous period</p>
+            <p className="text-lg font-bold text-gray-800">₹{comparison.previous_period.total.toFixed(2)}</p>
+            <p className="text-xs text-gray-500">{comparison.previous_period.start} – {comparison.previous_period.end}</p>
+          </div>
+          <div>
+            <p className="text-xs text-gray-500">Difference</p>
+            <p className={`text-lg font-bold ${isIncrease ? 'text-red-600' : 'text-green-600'}`}>
+              {comparison.difference > 0 ? '+' : ''}₹{comparison.difference.toFixed(2)}
+            </p>
+            <p className="text-xs text-gray-500">Percent change: {percentage}</p>
+          </div>
+        </div>
+      </section>
+    );
   };
 
   return (
@@ -367,8 +456,8 @@ export default function ExpenseDisplay() {
       </div>
 
       {/* View Mode Selector */}
-      <div className="flex gap-2 mb-6 p-2 bg-white/50 rounded-2xl">
-        {(['daily', 'weekly', 'monthly'] as ViewMode[]).map(mode => (
+      <div className="flex flex-wrap gap-2 mb-6 p-2 bg-white/50 rounded-2xl">
+        {(['daily', 'weekly', 'monthly', 'yearly'] as ViewMode[]).map(mode => (
           <button
             key={mode}
             onClick={() => setViewMode(mode)}
@@ -383,7 +472,31 @@ export default function ExpenseDisplay() {
         ))}
       </div>
 
-      {/* Date Selector */}
+      {/* Period selector */}
+      {viewMode === 'yearly' ? (
+        <div className="mb-8">
+          <label className="flex items-center gap-2 text-sm font-semibold text-gray-700 mb-3">
+            <Calendar className="w-4 h-4" />
+            Select Year
+          </label>
+          <input
+            type="number"
+            min="2"
+            max="9999"
+            value={yearInput}
+            onChange={(event) => setYearInput(event.target.value)}
+            onBlur={() => {
+              const nextYear = Number(yearInput);
+              if (Number.isInteger(nextYear) && nextYear >= 2 && nextYear <= 9999) {
+                setYear(nextYear);
+              } else {
+                setYearInput(String(year));
+              }
+            }}
+            className="w-full px-4 py-3 bg-white/50 border border-gray-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+          />
+        </div>
+      ) : (
       <div className="mb-8">
         <label className="flex items-center gap-2 text-sm font-semibold text-gray-700 mb-3">
           <Calendar className="w-4 h-4" />
@@ -396,6 +509,7 @@ export default function ExpenseDisplay() {
           className="w-full px-4 py-3 bg-white/50 border border-gray-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
         />
       </div>
+      )}
 
       {/* Data Display */}
       <div className="min-h-[400px]">
@@ -406,11 +520,17 @@ export default function ExpenseDisplay() {
               <p className="text-gray-500">Loading analytics...</p>
             </div>
           </div>
+        ) : analyticsError ? (
+          <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            {analyticsError}
+          </div>
         ) : (
           <>
+            {renderComparison()}
             {viewMode === 'daily' && renderDailyView()}
             {viewMode === 'weekly' && renderWeeklyView()}
             {viewMode === 'monthly' && renderMonthlyView()}
+            {viewMode === 'yearly' && <YearlyAnalyticsChart data={yearlyTotals} />}
           </>
         )}
       </div>
